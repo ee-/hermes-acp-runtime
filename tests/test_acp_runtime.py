@@ -39,12 +39,15 @@ for raw in sys.stdin:
         print("diagnostic line on stdout", flush=True)
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": None}), flush=True)
         print(json.dumps({"jsonrpc": "2.0", "method": "other/event", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "IGNORED"}}}}), flush=True)
-        # Emit tool progress and message chunks.
+        # Emit thought chunk, tool call with locations/toolCallId, and completion.
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
-            "update": {"sessionUpdate": "tool_call", "kind": "search", "title": "grep"}
+            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}}
         }}), flush=True)
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
-            "update": {"sessionUpdate": "tool_call_update", "kind": "search", "status": "completed"}
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "kind": "search", "title": "tool", "locations": [{"path": "a.py"}, {"path": "b.py"}]}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "kind": "search", "status": "completed"}
         }}), flush=True)
         leaked = os.environ.get("HERMES_SECRET_SHOULD_NOT_LEAK", "clean")
         chunk = f"[{os.getcwd()}|{leaked}] {text}\\n"
@@ -116,7 +119,11 @@ def test_happy_path_streams_steers_and_isolates_env(tmp_path, monkeypatch):
     assert "|clean]" in res.response
     assert str(repo.resolve()) in res.response
     assert len(deltas) == 2
-    assert [p[0][0] for p in progress] == ["tool.started", "tool.completed"] * 2
+    assert [p[0][0] for p in progress] == ["_thinking", "tool.started", "tool.completed"] * 2
+    started = [p for p in progress if p[0][0] == "tool.started"][0]
+    assert started[0][1] == "search"
+    assert started[0][2] == "a.py, b.py"
+    assert started[1].get("call_id") == "tc-1"
 
 
 def test_home_or_root_cwd_uses_tempdir(tmp_path):

@@ -107,6 +107,35 @@ def _safe_repo_cwd(raw_cwd: str) -> str | None:
     return None
 
 
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        return str(content.get("text") or "")
+    if isinstance(content, list):
+        return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return ""
+
+
+def _extract_preview(update: Mapping[str, Any]) -> str:
+    title = str(update.get("title") or "").strip()
+    if title and title.lower() not in ("tool", "unknown", "other"):
+        return title[:160]
+    locs = update.get("locations")
+    if isinstance(locs, list):
+        paths = [str(x.get("path") or "").strip() for x in locs if isinstance(x, dict) and x.get("path")]
+        if paths:
+            head = ", ".join(paths[:3])
+            return f"{head}, +{len(paths) - 3} more" if len(paths) > 3 else head
+    raw = update.get("rawInput")
+    if isinstance(raw, dict):
+        for key in ("query", "path", "file", "command", "url", "pattern"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:160]
+    return ""
+
+
 def _signal_process(proc: asyncio.subprocess.Process, *, force: bool) -> None:
     killpg = getattr(os, "killpg", None)
     if killpg is not None and os.name != "nt":
@@ -137,6 +166,21 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
 
     def send(**msg: Any) -> None:
         stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode("utf-8"))
+
+    def emit_progress(
+        event: str,
+        tool_kind: str,
+        preview: str = "",
+        raw_in: Any = None,
+        *,
+        is_error: bool = False,
+        call_id: str = "",
+    ) -> None:
+        args_dict = raw_in if isinstance(raw_in, dict) else {}
+        try:
+            ctx.emit_tool_progress(event, tool_kind, preview, args_dict, is_error=is_error, call_id=call_id)
+        except TypeError:
+            ctx.emit_tool_progress(event, tool_kind, preview, args_dict, is_error=is_error)
 
     async def call(req_id: int, method: str, **params: Any) -> dict[str, Any]:
         send(id=req_id, method=method, params=params)
@@ -175,27 +219,45 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
             if not isinstance(update, dict):
                 continue
             kind = update.get("sessionUpdate")
-            if kind == "agent_message_chunk":
-                content = update.get("content")
-                text = content.get("text", "") if isinstance(content, dict) else ""
+            if kind == "agent_thought_chunk":
+                thought = _extract_text(update.get("content"))
+                if thought:
+                    ctx.emit_tool_progress("_thinking", thought)
+            elif kind == "agent_message_chunk":
+                text = _extract_text(update.get("content"))
                 if text:
                     chunks.append(text)
                     ctx.emit_delta(text)
             elif kind == "tool_call":
-                ctx.emit_tool_progress(
+                tool_kind = str(update.get("kind") or "tool").strip().lower()
+                emit_progress(
                     "tool.started",
-                    "acp_" + str(update.get("kind", "tool")),
-                    str(update.get("title", ""))[:160],
-                    {},
+                    tool_kind,
+                    _extract_preview(update),
+                    update.get("rawInput"),
+                    call_id=str(update.get("toolCallId") or ""),
                 )
-            elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
-                ctx.emit_tool_progress(
-                    "tool.completed",
-                    "acp_" + str(update.get("kind", "tool")),
-                    "",
-                    {},
-                    is_error=(update["status"] == "failed"),
-                )
+            elif kind == "tool_call_update":
+                tool_kind = str(update.get("kind") or "").strip().lower()
+                cid = str(update.get("toolCallId") or "")
+                status = str(update.get("status") or "")
+                if status in ("completed", "failed"):
+                    emit_progress(
+                        "tool.completed",
+                        tool_kind,
+                        _extract_preview(update),
+                        update.get("rawInput"),
+                        is_error=(status == "failed"),
+                        call_id=cid,
+                    )
+                else:
+                    emit_progress(
+                        "tool.started",
+                        tool_kind,
+                        _extract_preview(update),
+                        update.get("rawInput"),
+                        call_id=cid,
+                    )
 
     async def drive() -> str:
         nonlocal active_session_id
