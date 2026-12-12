@@ -1,0 +1,29 @@
+# Example: delegation-only read-only worker backed by an ACP CLI (e.g. Antigravity CLI)
+# Install this plugin inside the worker profile:
+#   hermes -p gemini plugins install https://github.com/ee-/hermes-acp-runtime --enable
+
+providers:
+  acp-closed:
+    base_url: http://127.0.0.1:1/v1
+    default_model: acp-worker
+
+model:
+  provider: custom:acp-closed
+  default: acp-worker
+  turn_runtime: acp_session
+  turn_runtimes:
+    acp_session:
+      command: ["~/.local/bin/agy", "acp", "--sandbox"]
+      permissions: deny
+      delegation_only: true
+      delegation_only_message: >-
+        This profile is a delegation-only worker. Use the default profile and
+        delegate with route='expert'.
+      timeout_seconds: 300
+      env_passthrough: ["HOME", "PATH", "USER", "LANG", "XDG_RUNTIME_DIR"]
+      prompt_prefix: >-
+        Read-only expert task (research, code review, or bug diagnosis).
+        Use web search and/or inspect files in the workspace as needed.
+        Do not edit files or bypass the sandbox. Cite sources or file paths and line numbers.
+
+fallback_providers: []
