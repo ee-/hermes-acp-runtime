@@ -35,6 +35,10 @@ for raw in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {}}), flush=True)
         perm = json.loads(sys.stdin.readline())
         assert perm["result"]["outcome"]["outcome"] == "cancelled"
+        # Emit a non-JSON diagnostic line and a notification with null params to verify resilience.
+        print("diagnostic line on stdout", flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": None}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "other/event", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "IGNORED"}}}}), flush=True)
         # Emit tool progress and message chunks.
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
             "update": {"sessionUpdate": "tool_call", "kind": "search", "title": "grep"}

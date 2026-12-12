@@ -10,6 +10,8 @@ completion proxy.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -21,7 +23,6 @@ from typing import Any, Mapping
 try:
     from agent.turn_runtime import TurnRuntimeContext, TurnRuntimeProvider, TurnRuntimeResult
 except ImportError:  # Allows importing and unit-testing outside a Hermes checkout.
-    from dataclasses import dataclass
 
     @dataclass(frozen=True)
     class TurnRuntimeContext:  # type: ignore[no-redef]
@@ -51,44 +52,48 @@ except ImportError:  # Allows importing and unit-testing outside a Hermes checko
 logger = logging.getLogger(__name__)
 
 RUNTIME_NAME = "acp_session"
-_DEFAULT_ENV_PASSTHROUGH = ("HOME", "PATH", "USER", "LANG", "XDG_RUNTIME_DIR")
+_POSIX_ENV_PASSTHROUGH = ("HOME", "PATH", "USER", "LANG", "XDG_RUNTIME_DIR")
+_WINDOWS_ENV_PASSTHROUGH = ("PATH", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP")
 _DEFAULT_TIMEOUT_SECONDS = 300.0
 _STDOUT_LINE_LIMIT = 4 * 1024 * 1024
 
 
-def _resolve_command(cfg: Mapping[str, Any]) -> list[str]:
-    raw = cfg.get("command")
-    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) and x.strip() for x in raw):
+@dataclass(frozen=True)
+class _AcpRunSpec:
+    cmd: list[str]
+    env: dict[str, str]
+    prompt: str
+    timeout_seconds: float
+
+
+def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
+    raw_cmd = cfg.get("command")
+    if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(x, str) and x.strip() for x in raw_cmd):
         raise ValueError("`model.turn_runtimes.acp_session.command` must be a non-empty list of strings")
-    cmd = [part.strip() for part in raw]
+    cmd = [part.strip() for part in raw_cmd]
     cmd[0] = str(Path(cmd[0]).expanduser())
-    return cmd
 
-
-def _resolve_env(cfg: Mapping[str, Any]) -> dict[str, str]:
-    raw = cfg.get("env_passthrough")
-    if raw is None:
-        names = _DEFAULT_ENV_PASSTHROUGH
-    elif isinstance(raw, list) and all(isinstance(x, str) and x.strip() for x in raw):
-        names = tuple(x.strip() for x in raw)
+    raw_env = cfg.get("env_passthrough")
+    if raw_env is None:
+        names = _WINDOWS_ENV_PASSTHROUGH if os.name == "nt" else _POSIX_ENV_PASSTHROUGH
+    elif isinstance(raw_env, list) and all(isinstance(x, str) and x.strip() for x in raw_env):
+        names = tuple(x.strip() for x in raw_env)
     else:
         raise ValueError("`env_passthrough` must be a list of environment variable names")
-    return {k: os.environ[k] for k in names if k in os.environ}
+    env = {k: os.environ[k] for k in names if k in os.environ}
 
-
-def _resolve_timeout(cfg: Mapping[str, Any]) -> float:
-    raw = cfg.get("timeout_seconds", _DEFAULT_TIMEOUT_SECONDS)
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+    raw_timeout = cfg.get("timeout_seconds", _DEFAULT_TIMEOUT_SECONDS)
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or raw_timeout <= 0:
         raise ValueError("`timeout_seconds` must be a positive number")
-    return float(raw)
 
-
-def _resolve_permissions(cfg: Mapping[str, Any]) -> str:
     # shortcut: only "deny" is implemented; add interactive approval bridge if a writable ACP worker is needed
     mode = str(cfg.get("permissions", "deny")).strip().lower()
     if mode != "deny":
         raise ValueError(f"Unsupported `permissions` mode {mode!r}; only 'deny' is supported")
-    return mode
+
+    prefix = str(cfg.get("prompt_prefix") or "")
+    prompt = f"{prefix}{user_message}" if prefix else user_message
+    return _AcpRunSpec(cmd=cmd, env=env, prompt=prompt, timeout_seconds=float(raw_timeout))
 
 
 def _safe_repo_cwd(raw_cwd: str) -> str | None:
@@ -102,19 +107,22 @@ def _safe_repo_cwd(raw_cwd: str) -> str | None:
     return None
 
 
-async def _run_acp_session(
-    ctx: TurnRuntimeContext,
-    *,
-    cmd: list[str],
-    env: dict[str, str],
-    cwd: str,
-    prompt: str,
-    timeout_seconds: float,
-) -> str:
+def _signal_process(proc: asyncio.subprocess.Process, *, force: bool) -> None:
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None and os.name != "nt":
+        sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
+        killpg(proc.pid, sig)
+    elif force:
+        proc.kill()
+    else:
+        proc.terminate()
+
+
+async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str) -> str:
     proc = await asyncio.create_subprocess_exec(
-        *cmd,
+        *spec.cmd,
         cwd=cwd,
-        env=env,
+        env=spec.env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -125,6 +133,7 @@ async def _run_acp_session(
         raise RuntimeError("ACP stdio pipes unavailable")
     stdin, stdout = proc.stdin, proc.stdout
     chunks: list[str] = []
+    active_session_id: str | None = None
 
     def send(**msg: Any) -> None:
         stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode("utf-8"))
@@ -136,7 +145,13 @@ async def _run_acp_session(
             line = await stdout.readline()
             if not line:
                 raise RuntimeError("ACP subprocess disconnected")
-            msg = json.loads(line)
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                logger.debug("Skipping non-JSON line on ACP stdout: %r", line[:120])
+                continue
+            if not isinstance(msg, dict):
+                continue
             if "method" not in msg:
                 if msg.get("id") != req_id:
                     continue
@@ -152,7 +167,11 @@ async def _run_acp_session(
                 else:
                     send(id=msg["id"], error={"code": -32601, "message": "Unsupported"})
                 await stdin.drain()
-            update = msg.get("params", {}).get("update", {})
+                continue
+            if msg.get("method") != "session/update":
+                continue
+            params_obj = msg.get("params")
+            update = params_obj.get("update") if isinstance(params_obj, dict) else None
             if not isinstance(update, dict):
                 continue
             kind = update.get("sessionUpdate")
@@ -179,14 +198,18 @@ async def _run_acp_session(
                 )
 
     async def drive() -> str:
+        nonlocal active_session_id
         await call(1, "initialize", protocolVersion=1, clientCapabilities={})
         session = await call(2, "session/new", cwd=cwd, mcpServers=[])
         session_id = session.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             raise RuntimeError("ACP session/new returned no sessionId")
-        next_prompt: str | None = prompt
+        active_session_id = session_id
+        next_prompt: str | None = spec.prompt
         req_id = 3
         while next_prompt:
+            if chunks and not chunks[-1].endswith("\n"):
+                chunks.append("\n")
             result = await call(
                 req_id,
                 "session/prompt",
@@ -204,9 +227,13 @@ async def _run_acp_session(
 
     future = asyncio.create_task(drive())
     try:
-        async with asyncio.timeout(timeout_seconds):
+        async with asyncio.timeout(spec.timeout_seconds):
             while not future.done():
                 if ctx.is_interrupted():
+                    if active_session_id and proc.returncode is None:
+                        with contextlib.suppress(OSError):
+                            send(method="session/cancel", params={"sessionId": active_session_id})
+                            await asyncio.wait_for(stdin.drain(), 0.5)
                     raise InterruptedError("ACP task interrupted")
                 await asyncio.wait([future], timeout=0.25)
             return future.result()
@@ -214,23 +241,13 @@ async def _run_acp_session(
         future.cancel()
         await asyncio.gather(future, return_exceptions=True)
         if proc.returncode is None:
-            killpg = getattr(os, "killpg", None)
-            sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
             try:
-                if killpg is not None and os.name != "nt":
-                    killpg(proc.pid, signal.SIGTERM)
-                else:
-                    proc.terminate()
+                _signal_process(proc, force=False)
                 await asyncio.wait_for(proc.wait(), 4)
             except TimeoutError:
-                if killpg is not None and os.name != "nt":
-                    killpg(proc.pid, sigkill)
-                else:
-                    proc.kill()
-                try:
+                _signal_process(proc, force=True)
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(proc.wait(), 4)
-                except TimeoutError:
-                    pass
             except ProcessLookupError:
                 pass
 
@@ -263,41 +280,19 @@ class AcpSessionRuntime(TurnRuntimeProvider):
             )
 
         try:
-            cmd = _resolve_command(cfg)
-            env = _resolve_env(cfg)
-            timeout_seconds = _resolve_timeout(cfg)
-            _resolve_permissions(cfg)
+            spec = _parse_run_spec(cfg, ctx.user_message)
         except ValueError as exc:
             return TurnRuntimeResult(response=str(exc), exit_reason="acp_config_error", failed=True)
 
-        prefix = str(cfg.get("prompt_prefix") or "")
-        prompt = f"{prefix}{ctx.user_message}" if prefix else ctx.user_message
         repo_cwd = _safe_repo_cwd(ctx.cwd)
-
+        cwd_cm = (
+            contextlib.nullcontext(repo_cwd)
+            if repo_cwd is not None
+            else tempfile.TemporaryDirectory(prefix="hermes-acp-")
+        )
         try:
-            if repo_cwd is not None:
-                text = asyncio.run(
-                    _run_acp_session(
-                        ctx,
-                        cmd=cmd,
-                        env=env,
-                        cwd=repo_cwd,
-                        prompt=prompt,
-                        timeout_seconds=timeout_seconds,
-                    )
-                )
-            else:
-                with tempfile.TemporaryDirectory(prefix="hermes-acp-") as tmp_cwd:
-                    text = asyncio.run(
-                        _run_acp_session(
-                            ctx,
-                            cmd=cmd,
-                            env=env,
-                            cwd=tmp_cwd,
-                            prompt=prompt,
-                            timeout_seconds=timeout_seconds,
-                        )
-                    )
+            with cwd_cm as run_cwd:
+                text = asyncio.run(_run_acp_session(ctx, spec, run_cwd))
             return TurnRuntimeResult(response=text, exit_reason=f"text_response({RUNTIME_NAME})")
         except InterruptedError:
             return TurnRuntimeResult(response="", exit_reason="interrupted", interrupted=True)
