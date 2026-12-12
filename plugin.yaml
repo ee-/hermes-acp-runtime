@@ -2,4 +2,4 @@ name: hermes-acp-runtime
 version: "0.1.0"
 description: "Declarative whole-turn ACP (Agent Client Protocol) runtime plugin for Hermes Agent."
 author: ee-
-requires_hermes: ">=1.0.3"
+requires_hermes: ">=1.0.2"
