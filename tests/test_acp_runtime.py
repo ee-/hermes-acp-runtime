@@ -49,6 +49,51 @@ for raw in sys.stdin:
         if mode == "hang":
             print("stuck in turn", file=sys.stderr, flush=True)
             time.sleep(30)
+        if mode == "idle-hang":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "started\\n"}}
+            }}), flush=True)
+            print("stalled after first chunk", file=sys.stderr, flush=True)
+            time.sleep(30)
+            continue
+        if mode == "slow-progress":
+            for idx in range(6):
+                time.sleep(0.15)
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"step {idx}\\n"}}
+                }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+            continue
+        if mode == "tool-progress":
+            for idx in range(6):
+                time.sleep(0.15)
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": f"tc-{idx}", "kind": "read", "title": f"read {idx}"}
+                }}), flush=True)
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": f"tc-{idx}", "status": "completed"}
+                }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "tools done\\n"}}
+            }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+            continue
+        if mode == "heartbeat":
+            for _ in range(200):
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""}}
+                }}), flush=True)
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "usage_update", "used": 1, "size": 100}
+                }}), flush=True)
+                time.sleep(0.05)
+            time.sleep(30)
+        if mode == "endless-progress":
+            for idx in range(1000):
+                time.sleep(0.05)
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"tick {idx}\\n"}}
+                }}), flush=True)
         if mode == "empty":
             print("no output generated", file=sys.stderr, flush=True)
             print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
@@ -273,6 +318,100 @@ def test_startup_timeout_fails_fast(tmp_path):
     assert res.exit_reason == "acp_timeout"
     assert "startup timed out" in res.response
     assert "booting slowly" in res.response
+
+
+def test_idle_timeout_fails_hung_turn(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "idle-hang"],
+            "idle_timeout_seconds": 0.3,
+            "timeout_seconds": 2,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "idle" in res.response and "without progress" in res.response
+    assert "turn timed out" not in res.response
+    assert "stalled after first chunk" in res.response
+
+
+def test_progress_resets_idle_timeout(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "slow-progress"],
+            "idle_timeout_seconds": 0.35,
+            "timeout_seconds": 10,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is False
+    assert "step 5" in res.response
+
+
+def test_tool_progress_resets_idle_timeout(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "tool-progress"],
+            "idle_timeout_seconds": 0.35,
+            "timeout_seconds": 10,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is False
+
+
+def test_heartbeats_do_not_reset_idle_timeout(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "heartbeat"],
+            "idle_timeout_seconds": 0.3,
+            "timeout_seconds": 2,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "idle" in res.response and "without progress" in res.response
+
+
+def test_progress_cannot_exceed_absolute_timeout(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "endless-progress"],
+            "idle_timeout_seconds": 0.5,
+            "timeout_seconds": 0.7,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "turn timed out after 0.7s" in res.response
+    assert "idle" not in res.response
+
+
+def test_idle_timeout_disabled_by_default(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={"command": [sys.executable, str(server), "idle-hang"], "timeout_seconds": 0.35},
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "turn timed out after 0.35s" in res.response
+
+
+def test_idle_timeout_config_validation():
+    rt = mod.AcpSessionRuntime()
+    for bad in (0, -1, float("inf"), float("nan"), "1"):
+        ctx, _, _ = _make_ctx(config={"command": ["echo"], "idle_timeout_seconds": bad})
+        res = rt.run_turn(ctx)
+        assert res.exit_reason == "acp_config_error", bad
 
 
 def test_permission_denial_empty_end_turn_surfaces_tool_and_stderr(tmp_path):

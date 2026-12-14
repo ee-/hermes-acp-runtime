@@ -26,8 +26,9 @@ model:
       permissions: deny
       session_mode: auto
       delegation_only: true
-      timeout_seconds: 300
+      timeout_seconds: 1800
       startup_timeout_seconds: 15
+      idle_timeout_seconds: 300
       env_passthrough: ["HOME", "PATH", "USER", "LANG", "XDG_RUNTIME_DIR"]
       prompt_prefix: ""
       # Optional host precondition checks run before spawning the ACP CLI:
@@ -43,6 +44,7 @@ model:
 - `env_passthrough`: explicit allowlist of environment variables forwarded to the subprocess so Hermes model credentials never leak.
 - `timeout_seconds`: per-turn wall-clock timeout (default `300`).
 - `startup_timeout_seconds`: wall-clock timeout for `initialize` + `session/new` (default `15`).
+- `idle_timeout_seconds`: optional no-progress timeout (disabled by default). The clock starts after startup and resets only on non-empty agent messages/thoughts and meaningful tool calls/results, not heartbeats or empty updates. `timeout_seconds` remains the absolute cap including startup: `startup_timeout_seconds: 15`, `idle_timeout_seconds: 300`, and `timeout_seconds: 1800` allow a long turn that keeps progressing while stopping a stalled one after five minutes. Both limits fail with `acp_timeout`; the message says whether the turn was idle or hit the absolute cap.
 - `preflight`: optional list of `{command, message?, timeout_seconds?}` checks run before spawning the ACP server; non-zero exit fails fast with `acp_preflight_failed`.
 - `prompt_prefix`: optional text prepended to each user prompt.
 

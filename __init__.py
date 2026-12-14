@@ -13,10 +13,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import shutil
 import signal
 import tempfile
+import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -85,6 +87,7 @@ class _AcpRunSpec:
     session_mode: str | None
     timeout_seconds: float
     startup_timeout_seconds: float
+    idle_timeout_seconds: float | None
     preflight: tuple[_PreflightSpec, ...]
 
 
@@ -95,9 +98,20 @@ class _AcpTurnError(RuntimeError):
 
 
 def _parse_positive_number(raw: Any, field: str) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or raw <= 0
+        or not math.isfinite(raw)
+    ):
         raise ValueError(f"`{field}` must be a positive number")
     return float(raw)
+
+
+def _parse_optional_positive_number(raw: Any, field: str) -> float | None:
+    if raw is None:
+        return None
+    return _parse_positive_number(raw, field)
 
 
 def _parse_argv(raw: Any, field: str) -> list[str]:
@@ -144,6 +158,9 @@ def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
         cfg.get("startup_timeout_seconds", _DEFAULT_STARTUP_TIMEOUT_SECONDS),
         "startup_timeout_seconds",
     )
+    idle_timeout_seconds = _parse_optional_positive_number(
+        cfg.get("idle_timeout_seconds"), "idle_timeout_seconds"
+    )
 
     mode = str(cfg.get("permissions", "deny")).strip().lower()
     if mode not in _PERMISSIONS_MODES:
@@ -170,6 +187,7 @@ def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
         session_mode=session_mode,
         timeout_seconds=timeout_seconds,
         startup_timeout_seconds=startup_timeout_seconds,
+        idle_timeout_seconds=idle_timeout_seconds,
         preflight=preflight,
     )
 
@@ -251,6 +269,19 @@ def _extract_text(content: Any) -> str:
     if isinstance(content, list):
         return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
     return ""
+
+
+def _is_progress_update(update: Mapping[str, Any]) -> bool:
+    kind = update.get("sessionUpdate")
+    if kind in ("agent_message_chunk", "agent_thought_chunk"):
+        return bool(_extract_text(update.get("content")).strip())
+    if kind == "tool_call":
+        return bool(str(update.get("toolCallId") or "").strip())
+    if kind == "tool_call_update":
+        return bool(str(update.get("toolCallId") or "").strip()) and any(
+            str(update.get(key) or "").strip() for key in ("status", "kind", "title")
+        )
+    return False
 
 
 def _extract_preview(update: Mapping[str, Any]) -> str:
@@ -452,6 +483,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
     denials_since_text = 0
     active_session_id: str | None = None
     phase = "startup"
+    last_progress = time.monotonic()
 
     def send(**msg: Any) -> None:
         stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode("utf-8"))
@@ -482,7 +514,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
             ctx.emit_tool_progress(event, tool_kind, preview, args_dict, is_error=is_error)
 
     async def call(req_id: int, method: str, **params: Any) -> dict[str, Any]:
-        nonlocal denials_since_text
+        nonlocal denials_since_text, last_progress
         send(id=req_id, method=method, params=params)
         await stdin.drain()
         while True:
@@ -541,6 +573,8 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
             if not isinstance(update, dict):
                 continue
             kind = update.get("sessionUpdate")
+            if _is_progress_update(update):
+                last_progress = time.monotonic()
             if kind == "agent_thought_chunk":
                 thought = _extract_text(update.get("content"))
                 if thought:
@@ -597,7 +631,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                 )
 
     async def drive() -> str:
-        nonlocal active_session_id, phase
+        nonlocal active_session_id, phase, last_progress
         startup_limit = min(spec.startup_timeout_seconds, spec.timeout_seconds)
         req_id = 3
         try:
@@ -625,6 +659,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                 f"ACP startup timed out after {startup_limit:g}s{_format_stderr(stderr_lines)}",
             ) from exc
         phase = "turn"
+        last_progress = time.monotonic()
         next_prompt: str | None = spec.prompt
         while next_prompt:
             if chunks and not chunks[-1].endswith("\n"):
@@ -668,6 +703,16 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                             send(method="session/cancel", params={"sessionId": active_session_id})
                             await asyncio.wait_for(stdin.drain(), 0.5)
                     raise InterruptedError("ACP task interrupted")
+                if (
+                    spec.idle_timeout_seconds is not None
+                    and phase == "turn"
+                    and time.monotonic() - last_progress >= spec.idle_timeout_seconds
+                ):
+                    raise _AcpTurnError(
+                        "acp_timeout",
+                        f"ACP idle timeout after {spec.idle_timeout_seconds:g}s without progress "
+                        f"(absolute cap {spec.timeout_seconds:g}s){_format_stderr(stderr_lines)}",
+                    )
                 await asyncio.wait([future], timeout=0.25)
             return future.result()
     except TimeoutError as exc:
