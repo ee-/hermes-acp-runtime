@@ -195,7 +195,7 @@ def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
         raise ValueError(
             "`idle_timeout_seconds` requires Hermes Agent's `agent.turn_watchdog` module"
         )
-    soft_timeout_seconds = timeout_seconds or _DEFAULT_SOFT_TIMEOUT_SECONDS
+    soft_timeout_seconds = _DEFAULT_SOFT_TIMEOUT_SECONDS
 
     mode = str(cfg.get("permissions", "deny")).strip().lower()
     if mode not in _PERMISSIONS_MODES:
@@ -556,8 +556,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
             ctx.emit_tool_progress(event, tool_kind, preview, args_dict, is_error=is_error)
 
     def watchdog_warn(message: str) -> None:
-        with contextlib.suppress(Exception):
-            ctx.emit_tool_progress("_watchdog", message)
+        ctx.emit_tool_progress("_watchdog", message)
 
     def observe_tool(update: Mapping[str, Any], default_status: str) -> None:
         if watchdog is None:
@@ -639,14 +638,14 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
             kind = update.get("sessionUpdate")
             if kind == "agent_thought_chunk":
                 thought = _extract_text(update.get("content"))
-                if thought:
+                if thought.strip():
                     if watchdog is not None:
                         watchdog.observe("text")
                     ctx.emit_tool_progress("_thinking", thought)
             elif kind == "agent_message_chunk":
                 text = _extract_text(update.get("content"))
                 if text:
-                    if watchdog is not None:
+                    if watchdog is not None and text.strip():
                         watchdog.observe("text")
                     denials_since_text = 0
                     chunks.append(text)
@@ -748,6 +747,11 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                 sessionId=session_id,
                 prompt=[{"type": "text", "text": next_prompt}],
             )
+            # The reader may process all failures and end_turn in one poll.
+            # Never drain another steer or accept a reply after a latched stop.
+            if watchdog is not None and (stop := watchdog.check()):
+                raise _AcpTurnError("acp_timeout", f"ACP watchdog stopped turn: {stop}",
+                                    partial="".join(chunks))
             raw_usage = result.get("usage")
             if isinstance(raw_usage, Mapping) and raw_usage:
                 emit_usage({"spend": raw_usage, "api_calls": 1})

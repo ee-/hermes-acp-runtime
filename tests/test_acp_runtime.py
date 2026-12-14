@@ -78,7 +78,7 @@ for raw in sys.stdin:
             }}), flush=True)
             time.sleep(30)
             continue
-        if mode == "fail-loop":
+        if mode in ("fail-loop", "fail-race"):
             for idx in range(3):
                 print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
                     "update": {
@@ -90,7 +90,13 @@ for raw in sys.stdin:
                         "rawOutput": "AssertionError: boom",
                     }
                 }}), flush=True)
-            time.sleep(30)
+            if mode == "fail-race":
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}
+                }}), flush=True)
+                print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+            else:
+                time.sleep(30)
             continue
         if mode == "slow-progress":
             for idx in range(6):
@@ -555,6 +561,14 @@ def test_timeout_zero_requires_idle_guard_and_disables_absolute_cap(tmp_path):
     assert res_idle.exit_reason == "acp_timeout"
     assert "idle" in res_idle.response and "absolute cap disabled" in res_idle.response
     assert "timed out after 0s" not in res_idle.response
+
+
+def test_immediate_end_turn_cannot_clear_a_latched_stop(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(config={"command": [sys.executable, str(server), "fail-race"],
+                                 "idle_timeout_seconds": 5, "timeout_seconds": 0})
+    result = mod.AcpSessionRuntime().run_turn(ctx)
+    assert result.failed and 'repeated tool failure' in result.response
 
 
 def test_repeated_identical_tool_failures_stop_after_two_stalls(tmp_path):
