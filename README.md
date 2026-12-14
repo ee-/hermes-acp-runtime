@@ -42,11 +42,13 @@ model:
 - `session_mode`: optional ACP mode ID passed to `session/set_mode` after `session/new` (for example `"auto"` when running inside `--sandbox` so sandboxed commands run without interactive prompts while unsandboxed requests still follow `permissions`).
 - `delegation_only`: when `true`, refuses direct interactive turns and only runs when spawned as a subagent. Optional `delegation_only_message` customizes the refusal text.
 - `env_passthrough`: explicit allowlist of environment variables forwarded to the subprocess so Hermes model credentials never leak.
-- `timeout_seconds`: per-turn wall-clock timeout (default `300`).
+- `timeout_seconds`: per-turn absolute wall-clock timeout (default `300`). Set to `0` to disable the absolute cap; this is accepted only when `idle_timeout_seconds` is also set. Startup keeps its own `startup_timeout_seconds` bound either way.
 - `startup_timeout_seconds`: wall-clock timeout for `initialize` + `session/new` (default `15`).
-- `idle_timeout_seconds`: optional no-progress timeout (disabled by default). The clock starts after startup and resets only on non-empty agent messages/thoughts and meaningful tool calls/results, not heartbeats or empty updates. `timeout_seconds` remains the absolute cap including startup: `startup_timeout_seconds: 15`, `idle_timeout_seconds: 300`, and `timeout_seconds: 1800` allow a long turn that keeps progressing while stopping a stalled one after five minutes. Both limits fail with `acp_timeout`; the message says whether the turn was idle or hit the absolute cap.
+- `idle_timeout_seconds`: optional no-progress guard (disabled by default) backed by Hermes Agent's `agent.turn_watchdog`. It starts after startup and counts only non-empty agent messages/thoughts and meaningful tool activity, not heartbeats, empty updates or usage reports. In-flight tools get a bounded grace window; repeated identical tool failures warn and then stop the turn. Warnings are forwarded through `emit_tool_progress` as `_watchdog` events. `timeout_seconds`, when non-zero, remains the absolute cap including startup. Both stops fail with `acp_timeout`; the message says whether the turn was idle, repeated a failure, or hit the absolute cap.
 - `preflight`: optional list of `{command, message?, timeout_seconds?}` checks run before spawning the ACP server; non-zero exit fails fast with `acp_preflight_failed`.
 - `prompt_prefix`: optional text prepended to each user prompt.
+
+On timeout, idle/repeated-failure stops, and interruption, the plugin cancels the session, terminates the subprocess, and returns bounded partial assistant text (never thoughts) with `failed=True`. It does not retry the turn.
 
 Failure exit reasons: `acp_config_error`, `acp_invalid_input`, `acp_preflight_failed`, `acp_permission_denied`, `acp_timeout`, `acp_process_error`, and `acp_empty_response`. Denied tool calls and subprocess `stderr` tails are surfaced in failure responses so callers do not blindly retry broken setups.
 
@@ -57,8 +59,10 @@ See [examples/agy-readonly.yaml](examples/agy-readonly.yaml) for a read-only wor
 ## Test
 
 ```sh
-pytest
+PYTHONPATH=/path/to/hermes pytest
 ```
+
+The idle/watchdog tests import the host's `agent.turn_watchdog`, so its parent directory must be on `PYTHONPATH`.
 
 ## License
 

@@ -18,7 +18,6 @@ import os
 import shutil
 import signal
 import tempfile
-import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -55,6 +54,12 @@ except ImportError:  # Allows importing and unit-testing outside a Hermes checko
         pass
 
 
+try:
+    from agent.turn_watchdog import TurnWatchdog
+except ImportError:  # Allows importing outside a Hermes checkout without idle guard support.
+    TurnWatchdog = None  # type: ignore[assignment,misc]
+
+
 logger = logging.getLogger(__name__)
 
 RUNTIME_NAME = "acp_session"
@@ -62,8 +67,10 @@ _POSIX_ENV_PASSTHROUGH = ("HOME", "PATH", "USER", "LANG", "XDG_RUNTIME_DIR")
 _WINDOWS_ENV_PASSTHROUGH = ("PATH", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP")
 _DEFAULT_TIMEOUT_SECONDS = 300.0
 _DEFAULT_STARTUP_TIMEOUT_SECONDS = 15.0
+_DEFAULT_SOFT_TIMEOUT_SECONDS = 1800.0
 _DEFAULT_PREFLIGHT_TIMEOUT_SECONDS = 5.0
 _STDOUT_LINE_LIMIT = 4 * 1024 * 1024
+_PARTIAL_MAX_CHARS = 4000
 _PERMISSIONS_MODES = frozenset({"deny", "read_only", "allow"})
 _READ_ONLY_TOOL_KINDS = frozenset({"read", "search", "fetch", "think"})
 _MAX_DENIALS_WITHOUT_TEXT = 3
@@ -88,13 +95,21 @@ class _AcpRunSpec:
     timeout_seconds: float
     startup_timeout_seconds: float
     idle_timeout_seconds: float | None
+    soft_timeout_seconds: float
     preflight: tuple[_PreflightSpec, ...]
 
 
 class _AcpTurnError(RuntimeError):
-    def __init__(self, exit_reason: str, detail: str) -> None:
+    def __init__(self, exit_reason: str, detail: str, *, partial: str = "") -> None:
         super().__init__(detail)
         self.exit_reason = exit_reason
+        self.partial = partial
+
+
+class _AcpInterrupted(InterruptedError):
+    def __init__(self, partial: str) -> None:
+        super().__init__("ACP task interrupted")
+        self.partial = partial
 
 
 def _parse_positive_number(raw: Any, field: str) -> float:
@@ -105,6 +120,17 @@ def _parse_positive_number(raw: Any, field: str) -> float:
         or not math.isfinite(raw)
     ):
         raise ValueError(f"`{field}` must be a positive number")
+    return float(raw)
+
+
+def _parse_nonnegative_number(raw: Any, field: str) -> float:
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or raw < 0
+        or not math.isfinite(raw)
+    ):
+        raise ValueError(f"`{field}` must be a non-negative number")
     return float(raw)
 
 
@@ -153,7 +179,9 @@ def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
         raise ValueError("`env_passthrough` must be a list of environment variable names")
     env = {k: os.environ[k] for k in names if k in os.environ}
 
-    timeout_seconds = _parse_positive_number(cfg.get("timeout_seconds", _DEFAULT_TIMEOUT_SECONDS), "timeout_seconds")
+    timeout_seconds = _parse_nonnegative_number(
+        cfg.get("timeout_seconds", _DEFAULT_TIMEOUT_SECONDS), "timeout_seconds"
+    )
     startup_timeout_seconds = _parse_positive_number(
         cfg.get("startup_timeout_seconds", _DEFAULT_STARTUP_TIMEOUT_SECONDS),
         "startup_timeout_seconds",
@@ -161,6 +189,13 @@ def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
     idle_timeout_seconds = _parse_optional_positive_number(
         cfg.get("idle_timeout_seconds"), "idle_timeout_seconds"
     )
+    if timeout_seconds == 0 and idle_timeout_seconds is None:
+        raise ValueError("`timeout_seconds` may be 0 only when `idle_timeout_seconds` is set")
+    if idle_timeout_seconds is not None and TurnWatchdog is None:
+        raise ValueError(
+            "`idle_timeout_seconds` requires Hermes Agent's `agent.turn_watchdog` module"
+        )
+    soft_timeout_seconds = timeout_seconds or _DEFAULT_SOFT_TIMEOUT_SECONDS
 
     mode = str(cfg.get("permissions", "deny")).strip().lower()
     if mode not in _PERMISSIONS_MODES:
@@ -188,6 +223,7 @@ def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
         timeout_seconds=timeout_seconds,
         startup_timeout_seconds=startup_timeout_seconds,
         idle_timeout_seconds=idle_timeout_seconds,
+        soft_timeout_seconds=soft_timeout_seconds,
         preflight=preflight,
     )
 
@@ -271,19 +307,6 @@ def _extract_text(content: Any) -> str:
     return ""
 
 
-def _is_progress_update(update: Mapping[str, Any]) -> bool:
-    kind = update.get("sessionUpdate")
-    if kind in ("agent_message_chunk", "agent_thought_chunk"):
-        return bool(_extract_text(update.get("content")).strip())
-    if kind == "tool_call":
-        return bool(str(update.get("toolCallId") or "").strip())
-    if kind == "tool_call_update":
-        return bool(str(update.get("toolCallId") or "").strip()) and any(
-            str(update.get(key) or "").strip() for key in ("status", "kind", "title")
-        )
-    return False
-
-
 def _extract_preview(update: Mapping[str, Any]) -> str:
     title = str(update.get("title") or "").strip()
     if title and title.lower() not in ("tool", "unknown", "other"):
@@ -301,6 +324,25 @@ def _extract_preview(update: Mapping[str, Any]) -> str:
             if isinstance(val, str) and val.strip():
                 return val.strip()[:160]
     return ""
+
+
+def _failure_evidence(update: Mapping[str, Any], preview: str) -> str:
+    bits = [preview]
+    for key in ("error", "rawOutput", "content"):
+        raw = update.get(key)
+        if raw is None:
+            continue
+        text = _extract_text(raw) if key == "content" else str(raw)
+        if text.strip():
+            bits.append(text.strip()[:200])
+    return " | ".join(bit for bit in bits if bit)[:400]
+
+
+def _bounded_partial(text: str) -> str:
+    text = text.strip()
+    if len(text) <= _PARTIAL_MAX_CHARS:
+        return text
+    return text[:_PARTIAL_MAX_CHARS] + "\n...[truncated]"
 
 
 def _signal_process(proc: asyncio.subprocess.Process, *, force: bool) -> None:
@@ -483,7 +525,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
     denials_since_text = 0
     active_session_id: str | None = None
     phase = "startup"
-    last_progress = time.monotonic()
+    watchdog: TurnWatchdog | None = None
 
     def send(**msg: Any) -> None:
         stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode("utf-8"))
@@ -513,8 +555,33 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
         except TypeError:
             ctx.emit_tool_progress(event, tool_kind, preview, args_dict, is_error=is_error)
 
+    def watchdog_warn(message: str) -> None:
+        with contextlib.suppress(Exception):
+            ctx.emit_tool_progress("_watchdog", message)
+
+    def observe_tool(update: Mapping[str, Any], default_status: str) -> None:
+        if watchdog is None:
+            return
+        cid = str(update.get("toolCallId") or "").strip()
+        if not cid:
+            return
+        status = str(update.get("status") or default_status).strip().lower()
+        preview = _extract_preview(update)
+        if status == "completed":
+            watchdog.observe("success", cid, "completed", preview)
+        elif status == "failed":
+            watchdog.observe("failure", cid, "failed", _failure_evidence(update, preview))
+        else:
+            watchdog.observe("tool", cid, status, preview)
+
+    async def request_cancel() -> None:
+        if active_session_id and proc.returncode is None:
+            with contextlib.suppress(OSError, TimeoutError):
+                send(method="session/cancel", params={"sessionId": active_session_id})
+                await asyncio.wait_for(stdin.drain(), 0.5)
+
     async def call(req_id: int, method: str, **params: Any) -> dict[str, Any]:
-        nonlocal denials_since_text, last_progress
+        nonlocal denials_since_text
         send(id=req_id, method=method, params=params)
         await stdin.drain()
         while True:
@@ -557,10 +624,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                         denied.append(label)
                         denials_since_text += 1
                         if denials_since_text >= _MAX_DENIALS_WITHOUT_TEXT:
-                            if active_session_id and proc.returncode is None:
-                                with contextlib.suppress(OSError):
-                                    send(method="session/cancel", params={"sessionId": active_session_id})
-                                    await asyncio.wait_for(stdin.drain(), 0.5)
+                            await request_cancel()
                             raise _format_denial_error(spec.permissions, denied, stderr_lines, aborted=True)
                 else:
                     send(id=msg["id"], error={"code": -32601, "message": "Unsupported"})
@@ -573,20 +637,23 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
             if not isinstance(update, dict):
                 continue
             kind = update.get("sessionUpdate")
-            if _is_progress_update(update):
-                last_progress = time.monotonic()
             if kind == "agent_thought_chunk":
                 thought = _extract_text(update.get("content"))
                 if thought:
+                    if watchdog is not None:
+                        watchdog.observe("text")
                     ctx.emit_tool_progress("_thinking", thought)
             elif kind == "agent_message_chunk":
                 text = _extract_text(update.get("content"))
                 if text:
+                    if watchdog is not None:
+                        watchdog.observe("text")
                     denials_since_text = 0
                     chunks.append(text)
                     ctx.emit_delta(text)
             elif kind == "tool_call":
                 tool_kind = str(update.get("kind") or "tool").strip().lower()
+                observe_tool(update, "pending")
                 emit_progress(
                     "tool.started",
                     tool_kind,
@@ -598,6 +665,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                 tool_kind = str(update.get("kind") or "").strip().lower()
                 cid = str(update.get("toolCallId") or "")
                 status = str(update.get("status") or "")
+                observe_tool(update, "in_progress")
                 if status in ("completed", "failed"):
                     emit_progress(
                         "tool.completed",
@@ -631,8 +699,12 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                 )
 
     async def drive() -> str:
-        nonlocal active_session_id, phase, last_progress
-        startup_limit = min(spec.startup_timeout_seconds, spec.timeout_seconds)
+        nonlocal active_session_id, phase, watchdog
+        startup_limit = (
+            spec.startup_timeout_seconds
+            if spec.timeout_seconds == 0
+            else min(spec.startup_timeout_seconds, spec.timeout_seconds)
+        )
         req_id = 3
         try:
             async with asyncio.timeout(startup_limit):
@@ -658,8 +730,13 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
                 "acp_timeout",
                 f"ACP startup timed out after {startup_limit:g}s{_format_stderr(stderr_lines)}",
             ) from exc
+        if spec.idle_timeout_seconds is not None:
+            watchdog = TurnWatchdog(
+                warn=watchdog_warn,
+                idle=spec.idle_timeout_seconds,
+                soft=spec.soft_timeout_seconds,
+            )
         phase = "turn"
-        last_progress = time.monotonic()
         next_prompt: str | None = spec.prompt
         while next_prompt:
             if chunks and not chunks[-1].endswith("\n"):
@@ -695,30 +772,34 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
 
     future = asyncio.create_task(drive())
     try:
-        async with asyncio.timeout(spec.timeout_seconds):
+        async with asyncio.timeout(spec.timeout_seconds or None):
             while not future.done():
                 if ctx.is_interrupted():
-                    if active_session_id and proc.returncode is None:
-                        with contextlib.suppress(OSError):
-                            send(method="session/cancel", params={"sessionId": active_session_id})
-                            await asyncio.wait_for(stdin.drain(), 0.5)
-                    raise InterruptedError("ACP task interrupted")
-                if (
-                    spec.idle_timeout_seconds is not None
-                    and phase == "turn"
-                    and time.monotonic() - last_progress >= spec.idle_timeout_seconds
-                ):
-                    raise _AcpTurnError(
-                        "acp_timeout",
-                        f"ACP idle timeout after {spec.idle_timeout_seconds:g}s without progress "
-                        f"(absolute cap {spec.timeout_seconds:g}s){_format_stderr(stderr_lines)}",
-                    )
+                    await request_cancel()
+                    raise _AcpInterrupted("".join(chunks))
+                if watchdog is not None and phase == "turn":
+                    stop = watchdog.check()
+                    if stop:
+                        await request_cancel()
+                        cap = (
+                            f"absolute cap {spec.timeout_seconds:g}s"
+                            if spec.timeout_seconds > 0
+                            else "absolute cap disabled"
+                        )
+                        raise _AcpTurnError(
+                            "acp_timeout",
+                            f"ACP watchdog stopped turn: {stop} "
+                            f"(without progress; {cap}){_format_stderr(stderr_lines)}",
+                            partial="".join(chunks),
+                        )
                 await asyncio.wait([future], timeout=0.25)
             return future.result()
     except TimeoutError as exc:
+        await request_cancel()
         raise _AcpTurnError(
             "acp_timeout",
             f"ACP {phase} timed out after {spec.timeout_seconds:g}s{_format_stderr(stderr_lines)}",
+            partial="".join(chunks),
         ) from exc
     finally:
         future.cancel()
@@ -770,12 +851,31 @@ class AcpSessionRuntime(TurnRuntimeProvider):
             with cwd_cm as run_cwd:
                 text = asyncio.run(_run_acp_session(ctx, spec, run_cwd))
             return TurnRuntimeResult(response=text, exit_reason=f"text_response({RUNTIME_NAME})")
+        except _AcpInterrupted as exc:
+            partial = _bounded_partial(exc.partial)
+            response = (
+                f"ACP task interrupted before completion.\n\nPartial assistant output:\n{partial}"
+                if partial
+                else ""
+            )
+            return TurnRuntimeResult(
+                response=response,
+                exit_reason="interrupted",
+                failed=True,
+                interrupted=True,
+            )
         except InterruptedError:
-            return TurnRuntimeResult(response="", exit_reason="interrupted", interrupted=True)
+            return TurnRuntimeResult(
+                response="", exit_reason="interrupted", failed=True, interrupted=True
+            )
         except _AcpTurnError as exc:
             logger.warning("ACP turn runtime failed (%s): %s", exc.exit_reason, exc)
+            response = f"ACP task failed: {exc}"
+            partial = _bounded_partial(exc.partial)
+            if partial:
+                response += f"\n\nPartial assistant output before stop:\n{partial}"
             return TurnRuntimeResult(
-                response=f"ACP task failed: {exc}",
+                response=response,
                 exit_reason=exc.exit_reason,
                 failed=True,
             )

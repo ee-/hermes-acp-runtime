@@ -56,6 +56,42 @@ for raw in sys.stdin:
             print("stalled after first chunk", file=sys.stderr, flush=True)
             time.sleep(30)
             continue
+        if mode == "idle-with-partial":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "SECRET_THOUGHT"}}
+            }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial answer\\n"}}
+            }}), flush=True)
+            print("stalled with partial", file=sys.stderr, flush=True)
+            time.sleep(30)
+            continue
+        if mode == "thought-hang":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "SECRET_THOUGHT"}}
+            }}), flush=True)
+            time.sleep(30)
+            continue
+        if mode == "huge-partial":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "X" * 6000}}
+            }}), flush=True)
+            time.sleep(30)
+            continue
+        if mode == "fail-loop":
+            for idx in range(3):
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": f"fail-{idx}",
+                        "kind": "execute",
+                        "title": "uv run pytest -q",
+                        "status": "failed",
+                        "rawOutput": "AssertionError: boom",
+                    }
+                }}), flush=True)
+            time.sleep(30)
+            continue
         if mode == "slow-progress":
             for idx in range(6):
                 time.sleep(0.15)
@@ -205,11 +241,17 @@ def _make_ctx(
     config=None,
     steers=None,
     interrupted_fn=None,
+    interrupt_after_deltas=None,
     usage_events=None,
 ):
     deltas: list[str] = []
     progress: list[tuple] = []
     queue = list(steers or [])
+    if interrupt_after_deltas is not None:
+        def _interrupted_after_deltas() -> bool:
+            return len(deltas) >= interrupt_after_deltas
+
+        interrupted_fn = _interrupted_after_deltas
     ctx = mod.TurnRuntimeContext(
         user_message=user_message,
         cwd=cwd,
@@ -404,6 +446,132 @@ def test_idle_timeout_disabled_by_default(tmp_path):
     assert res.failed is True
     assert res.exit_reason == "acp_timeout"
     assert "turn timed out after 0.35s" in res.response
+
+
+def test_idle_timeout_returns_bounded_partial_without_thoughts(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "idle-with-partial"],
+            "idle_timeout_seconds": 0.3,
+            "timeout_seconds": 2,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "idle" in res.response and "without progress" in res.response
+    assert "stalled with partial" in res.response
+    assert "Partial assistant output" in res.response and "partial answer" in res.response
+    assert "SECRET_THOUGHT" not in res.response
+
+
+def test_timeout_partial_is_bounded(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "huge-partial"],
+            "idle_timeout_seconds": 0.3,
+            "timeout_seconds": 2,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "...[truncated]" in res.response
+    assert res.response.count("X") == mod._PARTIAL_MAX_CHARS
+    assert len(res.response) < mod._PARTIAL_MAX_CHARS + 500
+
+
+def test_cancel_returns_partial_with_failed_flag(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "idle-with-partial"],
+            "timeout_seconds": 5,
+        },
+        interrupt_after_deltas=1,
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.interrupted is True
+    assert res.failed is True
+    assert res.exit_reason == "interrupted"
+    assert "partial answer" in res.response
+    assert "SECRET_THOUGHT" not in res.response
+
+
+def test_thought_only_stall_never_returns_partial(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "thought-hang"],
+            "idle_timeout_seconds": 0.3,
+            "timeout_seconds": 2,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "SECRET_THOUGHT" not in res.response
+    assert "Partial assistant output" not in res.response
+
+
+def test_watchdog_warning_surfaces_as_tool_progress(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, progress = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "idle-with-partial"],
+            "idle_timeout_seconds": 1.0,
+            "timeout_seconds": 3,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    warnings = [entry[0][1] for entry in progress if entry[0][0] == "_watchdog"]
+    assert any("[watchdog]" in message and "No activity" in message for message in warnings)
+
+
+def test_timeout_zero_requires_idle_guard_and_disables_absolute_cap(tmp_path):
+    server = _write_fake_server(tmp_path)
+    rt = mod.AcpSessionRuntime()
+
+    ctx_no_idle, _, _ = _make_ctx(
+        config={"command": [sys.executable, str(server), "idle-hang"], "timeout_seconds": 0},
+    )
+    res_no_idle = rt.run_turn(ctx_no_idle)
+    assert res_no_idle.exit_reason == "acp_config_error"
+    assert "idle_timeout_seconds" in res_no_idle.response
+
+    ctx_idle, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "idle-hang"],
+            "timeout_seconds": 0,
+            "idle_timeout_seconds": 0.3,
+        },
+    )
+    res_idle = rt.run_turn(ctx_idle)
+    assert res_idle.failed is True
+    assert res_idle.exit_reason == "acp_timeout"
+    assert "idle" in res_idle.response and "absolute cap disabled" in res_idle.response
+    assert "timed out after 0s" not in res_idle.response
+
+
+def test_repeated_identical_tool_failures_stop_after_two_stalls(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, progress = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "fail-loop"],
+            "idle_timeout_seconds": 5,
+            "timeout_seconds": 10,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "repeated tool failure without progress" in res.response
+    warnings = [entry[0][1] for entry in progress if entry[0][0] == "_watchdog"]
+    assert any("Repeated tool failure twice" in message for message in warnings)
 
 
 def test_idle_timeout_config_validation():
