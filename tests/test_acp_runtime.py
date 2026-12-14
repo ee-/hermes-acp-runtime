@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 import sys
-
-import pytest
+from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("hermes_acp_runtime", _ROOT / "__init__.py")
@@ -20,18 +18,102 @@ FAKE_ACP_SERVER = """
 import json, os, sys, time
 
 mode = sys.argv[1]
+if mode == "crash":
+    print("fatal startup error on stderr", file=sys.stderr, flush=True)
+    sys.exit(2)
+
+session_mode = None
+extra_dirs = []
 for raw in sys.stdin:
     msg = json.loads(raw)
     mid, method = msg.get("id"), msg.get("method")
     if method == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
-    elif method == "session/new":
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-1"}}), flush=True)
-    elif method == "session/prompt":
-        if mode == "hang":
+        if mode == "hang-startup":
+            print("booting slowly", file=sys.stderr, flush=True)
             time.sleep(30)
+        caps = {"sessionCapabilities": {"additionalDirectories": {}}} if mode == "worktree" else {}
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": caps}}), flush=True)
+    elif method == "session/new":
+        extra_dirs = msg.get("params", {}).get("additionalDirectories") or []
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-1"}}), flush=True)
+    elif method == "session/set_mode":
+        session_mode = msg["params"]["modeId"]
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        if mode == "worktree":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(extra_dirs)}}
+            }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+            continue
+        if mode == "hang":
+            print("stuck in turn", file=sys.stderr, flush=True)
+            time.sleep(30)
+        if mode == "empty":
+            print("no output generated", file=sys.stderr, flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+            continue
+        if mode == "deny-then-empty":
+            print("sandbox warning on stderr", file=sys.stderr, flush=True)
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "git diff origin/main...HEAD",
+                        "rawInput": {"CommandLine": "git diff origin/main...HEAD"},
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            }), flush=True)
+            perm = json.loads(sys.stdin.readline())
+            assert perm["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+            continue
+        if mode == "deny-loop":
+            for idx in range(5):
+                print(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {"name": "run_command", "kind": "execute", "title": f"cmd-{idx}"},
+                        "options": [{"optionId": "deny", "kind": "reject_once"}],
+                    },
+                }), flush=True)
+                sys.stdin.readline()
+            time.sleep(30)
+        if mode == "perm-matrix":
+            outcomes = []
+            for idx, kind in enumerate(("read", "execute")):
+                print(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 200 + idx,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {"name": f"tool_{kind}", "kind": kind, "title": f"do {kind}"},
+                        "options": [
+                            {"optionId": "allow", "kind": "allow_once"},
+                            {"optionId": "deny", "kind": "reject_once"},
+                        ],
+                    },
+                }), flush=True)
+                perm = json.loads(sys.stdin.readline())
+                outcomes.append(f"{kind}={perm['result']['outcome'].get('optionId')}")
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ",".join(outcomes)}}
+            }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+            continue
+
         text = msg["params"]["prompt"][0]["text"]
-        # Emit a permission prompt and verify the runtime cancels it.
+        # Emit a permission prompt without options and verify fallback cancels it.
         print(json.dumps({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {}}), flush=True)
         perm = json.loads(sys.stdin.readline())
         assert perm["result"]["outcome"]["outcome"] == "cancelled"
@@ -50,11 +132,17 @@ for raw in sys.stdin:
             "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "kind": "search", "status": "completed"}
         }}), flush=True)
         leaked = os.environ.get("HERMES_SECRET_SHOULD_NOT_LEAK", "clean")
-        chunk = f"[{os.getcwd()}|{leaked}] {text}\\n"
+        chunk = f"[{os.getcwd()}|{leaked}|{session_mode}] {text}\\n"
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}
         }}), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "update": {"sessionUpdate": "usage_update", "used": 11483, "size": 1048576, "cost": {"amount": 0.012, "currency": "USD"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 11453, "outputTokens": 30, "cachedReadTokens": 10000, "cachedWriteTokens": 0, "thoughtTokens": 28, "totalTokens": 11483},
+        }}), flush=True)
 """
 
 
@@ -72,6 +160,7 @@ def _make_ctx(
     config=None,
     steers=None,
     interrupted_fn=None,
+    usage_events=None,
 ):
     deltas: list[str] = []
     progress: list[tuple] = []
@@ -88,6 +177,7 @@ def _make_ctx(
         emit_tool_progress=lambda *a, **kw: progress.append((a, kw)),
         drain_steer=lambda: queue.pop(0) if queue else None,
         is_interrupted=interrupted_fn or (lambda: False),
+        emit_usage=usage_events.append if usage_events is not None else None,
     )
     return ctx, deltas, progress
 
@@ -98,13 +188,16 @@ def test_happy_path_streams_steers_and_isolates_env(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
 
+    usage_events: list[dict] = []
     ctx, deltas, progress = _make_ctx(
         user_message="first",
         cwd=str(repo),
         steers=["second"],
+        usage_events=usage_events,
         config={
             "command": [sys.executable, str(server), "ok"],
             "permissions": "deny",
+            "session_mode": "auto",
             "prompt_prefix": "PREFIX: ",
         },
     )
@@ -116,7 +209,7 @@ def test_happy_path_streams_steers_and_isolates_env(tmp_path, monkeypatch):
     assert "PREFIX: first" in res.response
     assert "second" in res.response
     assert "top-secret" not in res.response
-    assert "|clean]" in res.response
+    assert "|clean|auto]" in res.response
     assert str(repo.resolve()) in res.response
     assert len(deltas) == 2
     assert [p[0][0] for p in progress] == ["_thinking", "tool.started", "tool.completed"] * 2
@@ -124,6 +217,12 @@ def test_happy_path_streams_steers_and_isolates_env(tmp_path, monkeypatch):
     assert started[0][1] == "search"
     assert started[0][2] == "a.py, b.py"
     assert started[1].get("call_id") == "tc-1"
+    # Usage events emitted across both initial prompt and steer
+    assert sum(1 for e in usage_events if e.get("attempted")) == 2
+    ctx_events = [e for e in usage_events if "context_used" in e]
+    assert len(ctx_events) == 2 and ctx_events[-1] == {"context_used": 11483, "context_window": 1048576, "cost_usd": 0.012}
+    spend_events = [e for e in usage_events if "spend" in e]
+    assert len(spend_events) == 2 and spend_events[0]["spend"]["inputTokens"] == 11453 and spend_events[0]["api_calls"] == 1
 
 
 def test_home_or_root_cwd_uses_tempdir(tmp_path):
@@ -155,8 +254,117 @@ def test_timeout_kills_hung_subprocess(tmp_path):
     )
     res = mod.AcpSessionRuntime().run_turn(ctx)
     assert res.failed is True
-    assert res.exit_reason == "acp_task_failed"
-    assert "TimeoutError" in res.response
+    assert res.exit_reason == "acp_timeout"
+    assert "turn timed out" in res.response
+    assert "stuck in turn" in res.response
+
+
+def test_startup_timeout_fails_fast(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "hang-startup"],
+            "startup_timeout_seconds": 0.3,
+            "timeout_seconds": 10,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_timeout"
+    assert "startup timed out" in res.response
+    assert "booting slowly" in res.response
+
+
+def test_permission_denial_empty_end_turn_surfaces_tool_and_stderr(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={"command": [sys.executable, str(server), "deny-then-empty"], "permissions": "deny"},
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_permission_denied"
+    assert "run_command[execute]: git diff origin/main...HEAD" in res.response
+    assert "Do not retry unchanged" in res.response
+    assert "sandbox warning on stderr" in res.response
+
+
+def test_repeated_permission_denials_abort_before_timeout(tmp_path):
+    server = _write_fake_server(tmp_path)
+    ctx, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "deny-loop"],
+            "permissions": "deny",
+            "timeout_seconds": 10,
+        },
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is True
+    assert res.exit_reason == "acp_permission_denied"
+    assert "cmd-0" in res.response and "cmd-2" in res.response
+
+
+def test_permission_modes_read_only_and_allow(tmp_path):
+    server = _write_fake_server(tmp_path)
+    rt = mod.AcpSessionRuntime()
+
+    ctx_ro, _, _ = _make_ctx(
+        config={"command": [sys.executable, str(server), "perm-matrix"], "permissions": "read_only"},
+    )
+    res_ro = rt.run_turn(ctx_ro)
+    assert res_ro.failed is False
+    assert res_ro.response == "read=allow,execute=deny"
+
+    ctx_allow, _, _ = _make_ctx(
+        config={"command": [sys.executable, str(server), "perm-matrix"], "permissions": "allow"},
+    )
+    res_allow = rt.run_turn(ctx_allow)
+    assert res_allow.failed is False
+    assert res_allow.response == "read=allow,execute=allow"
+
+
+def test_true_empty_response_and_subprocess_crash(tmp_path):
+    server = _write_fake_server(tmp_path)
+    rt = mod.AcpSessionRuntime()
+
+    ctx_empty, _, _ = _make_ctx(config={"command": [sys.executable, str(server), "empty"]})
+    res_empty = rt.run_turn(ctx_empty)
+    assert res_empty.failed is True
+    assert res_empty.exit_reason == "acp_empty_response"
+    assert "no output generated" in res_empty.response
+
+    ctx_crash, _, _ = _make_ctx(config={"command": [sys.executable, str(server), "crash"]})
+    res_crash = rt.run_turn(ctx_crash)
+    assert res_crash.failed is True
+    assert res_crash.exit_reason == "acp_process_error"
+    assert "exit_code=2" in res_crash.response
+    assert "fatal startup error on stderr" in res_crash.response
+
+
+def test_preflight_and_missing_executable_fail_fast(tmp_path):
+    server = _write_fake_server(tmp_path)
+    rt = mod.AcpSessionRuntime()
+
+    ctx_missing, _, _ = _make_ctx(config={"command": [str(tmp_path / "no-such-bin")]})
+    res_missing = rt.run_turn(ctx_missing)
+    assert res_missing.failed is True
+    assert res_missing.exit_reason == "acp_preflight_failed"
+
+    ctx_pre, _, _ = _make_ctx(
+        config={
+            "command": [sys.executable, str(server), "ok"],
+            "preflight": [
+                {
+                    "command": [sys.executable, "-c", "import sys; print('no userns', file=sys.stderr); sys.exit(1)"],
+                    "message": "Sandbox unavailable.",
+                }
+            ],
+        },
+    )
+    res_pre = rt.run_turn(ctx_pre)
+    assert res_pre.failed is True
+    assert res_pre.exit_reason == "acp_preflight_failed"
+    assert "Sandbox unavailable." in res_pre.response
+    assert "no userns" in res_pre.response
 
 
 def test_interrupt_stops_subprocess(tmp_path):
@@ -182,11 +390,44 @@ def test_config_validation_rejects_bad_settings():
     ctx_no_cmd, _, _ = _make_ctx(config={})
     assert rt.run_turn(ctx_no_cmd).exit_reason == "acp_config_error"
 
-    ctx_bad_perm, _, _ = _make_ctx(config={"command": ["echo"], "permissions": "allow"})
+    ctx_bad_perm, _, _ = _make_ctx(config={"command": ["echo"], "permissions": "bogus"})
     assert rt.run_turn(ctx_bad_perm).exit_reason == "acp_config_error"
+
+    ctx_bad_startup, _, _ = _make_ctx(config={"command": ["echo"], "startup_timeout_seconds": 0})
+    assert rt.run_turn(ctx_bad_startup).exit_reason == "acp_config_error"
+
+    ctx_bad_preflight, _, _ = _make_ctx(config={"command": ["echo"], "preflight": [{"command": []}]})
+    assert rt.run_turn(ctx_bad_preflight).exit_reason == "acp_config_error"
+
+    ctx_bad_mode, _, _ = _make_ctx(config={"command": ["echo"], "session_mode": "   "})
+    assert rt.run_turn(ctx_bad_mode).exit_reason == "acp_config_error"
 
     ctx_bad_msg, _, _ = _make_ctx(user_message="", config={"command": ["echo"]})
     assert rt.run_turn(ctx_bad_msg).exit_reason == "acp_invalid_input"
+
+
+def test_worktree_forwards_git_common_dir_when_advertised(tmp_path):
+    server = _write_fake_server(tmp_path)
+    main_git = tmp_path / "repo" / ".git"
+    wt_meta = main_git / "worktrees" / "wt1"
+    wt_meta.mkdir(parents=True)
+    (wt_meta / "commondir").write_text("../..\n", encoding="utf-8")
+    wt = tmp_path / "repo" / ".worktrees" / "wt1"
+    wt.mkdir(parents=True)
+    (wt / ".git").write_text(f"gitdir: {wt_meta}\n", encoding="utf-8")
+
+    ctx, _, _ = _make_ctx(
+        cwd=str(wt),
+        config={"command": [sys.executable, str(server), "worktree"]},
+    )
+    res = mod.AcpSessionRuntime().run_turn(ctx)
+    assert res.failed is False
+    assert res.response == f'["{main_git.resolve()}"]'
+
+
+def test_subprocess_never_discards_stderr():
+    source = (_ROOT / "__init__.py").read_text(encoding="utf-8")
+    assert "stderr=asyncio.subprocess.DEVNULL" not in source
 
 
 def test_register_calls_plugin_context():

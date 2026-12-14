@@ -14,6 +14,7 @@ model:
   turn_runtimes:
     acp_session:
       command: ["~/.local/bin/agy", "acp", "--sandbox"]
+      session_mode: auto
       permissions: deny
       delegation_only: true
       delegation_only_message: >-

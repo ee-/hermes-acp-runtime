@@ -24,18 +24,29 @@ model:
     acp_session:
       command: ["~/.local/bin/my-acp-cli", "acp", "--sandbox"]
       permissions: deny
+      session_mode: auto
       delegation_only: true
       timeout_seconds: 300
+      startup_timeout_seconds: 15
       env_passthrough: ["HOME", "PATH", "USER", "LANG", "XDG_RUNTIME_DIR"]
       prompt_prefix: ""
+      # Optional host precondition checks run before spawning the ACP CLI:
+      # preflight:
+      #   - command: ["unshare", "-Ur", "true"]
+      #     message: "Host sandbox requires unprivileged user namespaces."
 ```
 
 - `command` (required): argv list passed directly to `create_subprocess_exec` (no shell). `~` is expanded on `command[0]`.
-- `permissions`: currently only `deny` (cancels every `session/request_permission` request).
+- `permissions`: `"deny"` (default, denies all `session/request_permission` requests), `"read_only"` (allows ACP read-only tool kinds `read`/`search`/`fetch`/`think`, denies everything else), or `"allow"`.
+- `session_mode`: optional ACP mode ID passed to `session/set_mode` after `session/new` (for example `"auto"` when running inside `--sandbox` so sandboxed commands run without interactive prompts while unsandboxed requests still follow `permissions`).
 - `delegation_only`: when `true`, refuses direct interactive turns and only runs when spawned as a subagent. Optional `delegation_only_message` customizes the refusal text.
 - `env_passthrough`: explicit allowlist of environment variables forwarded to the subprocess so Hermes model credentials never leak.
 - `timeout_seconds`: per-turn wall-clock timeout (default `300`).
+- `startup_timeout_seconds`: wall-clock timeout for `initialize` + `session/new` (default `15`).
+- `preflight`: optional list of `{command, message?, timeout_seconds?}` checks run before spawning the ACP server; non-zero exit fails fast with `acp_preflight_failed`.
 - `prompt_prefix`: optional text prepended to each user prompt.
+
+Failure exit reasons: `acp_config_error`, `acp_invalid_input`, `acp_preflight_failed`, `acp_permission_denied`, `acp_timeout`, `acp_process_error`, and `acp_empty_response`. Denied tool calls and subprocess `stderr` tails are surfaced in failure responses so callers do not blindly retry broken setups.
 
 When the active working directory is empty, `$HOME`, or `/`, the subprocess runs in a disposable temporary directory.
 
