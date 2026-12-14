@@ -41,7 +41,17 @@ model:
 - `permissions`: `"deny"` (default, denies all `session/request_permission` requests), `"read_only"` (allows ACP read-only tool kinds `read`/`search`/`fetch`/`think`, denies everything else), or `"allow"`.
 - `session_mode`: optional ACP mode ID passed to `session/set_mode` after `session/new` (for example `"auto"` when running inside `--sandbox` so sandboxed commands run without interactive prompts while unsandboxed requests still follow `permissions`).
 - `delegation_only`: when `true`, refuses direct interactive turns and only runs when spawned as a subagent. Optional `delegation_only_message` customizes the refusal text.
-- `env_passthrough`: explicit allowlist of environment variables forwarded to the subprocess so Hermes model credentials never leak.
+- `env_passthrough`: allowlist for the ACP process environment. Keep it minimal. This does not control filesystem access, CLI startup files or credentials loaded by a server.
+- `mcp_servers`: optional mapping of trusted names to stdio argv lists. The executable must be absolute (`~` is expanded). ACP receives each entry in `session/new.mcpServers` with an empty `env` list. Use absolute paths for scripts too. Never put credentials in argv. The ACP agent starts the server and controls its inherited environment. These services can run outside the terminal sandbox, so enable only narrowly scoped tools from a trusted installation. The default is no servers.
+
+Example for an operator-installed research server under `model.turn_runtimes.acp_session`:
+
+```yaml
+mcp_servers:
+  research: ["/opt/agent/bin/python", "-I", "-B", "/opt/tools/hermes_web.py", "/opt/agent", "parallel"]
+```
+
+Use the Hermes Agent interpreter and source tree with the optional `hermes-cli-coder/scripts/hermes_web.py` adapter. It uses external public search and extraction services. Only submit public queries and URLs. Keep sandbox flags and permission handling unchanged.
 - `timeout_seconds`: per-turn absolute wall-clock timeout (default `300`). Set to `0` to disable the absolute cap; this is accepted only when `idle_timeout_seconds` is also set. Startup keeps its own `startup_timeout_seconds` bound either way.
 - `startup_timeout_seconds`: wall-clock timeout for `initialize` + `session/new` (default `15`).
 - `idle_timeout_seconds`: optional no-progress guard (disabled by default) backed by Hermes Agent's `agent.turn_watchdog`. It starts after startup and counts only non-empty agent messages/thoughts and meaningful tool activity, not heartbeats, empty updates or usage reports. In-flight tools get a bounded grace window; repeated identical tool failures warn and then stop the turn. Warnings are forwarded through `emit_tool_progress` as `_watchdog` events. `timeout_seconds`, when non-zero, remains the absolute cap including startup. Both stops fail with `acp_timeout`; the message says whether the turn was idle, repeated a failure, or hit the absolute cap.

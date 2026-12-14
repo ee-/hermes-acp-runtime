@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
+
+import pytest
 
 _ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("hermes_acp_runtime", _ROOT / "__init__.py")
@@ -35,14 +38,15 @@ for raw in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": caps}}), flush=True)
     elif method == "session/new":
         extra_dirs = msg.get("params", {}).get("additionalDirectories") or []
+        servers = msg["params"]["mcpServers"]
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-1"}}), flush=True)
     elif method == "session/set_mode":
         session_mode = msg["params"]["modeId"]
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
     elif method == "session/prompt":
-        if mode == "worktree":
+        if mode in ("worktree", "mcp"):
             print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
-                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(extra_dirs)}}
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(servers if mode == "mcp" else extra_dirs)}}
             }}), flush=True)
             print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
             continue
@@ -273,6 +277,24 @@ def _make_ctx(
         emit_usage=usage_events.append if usage_events is not None else None,
     )
     return ctx, deltas, progress
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_session_stdio_servers(tmp_path, monkeypatch, configured):
+    monkeypatch.setenv("CUSTOM_SECRET", "sentinel")
+    config = {"command": [sys.executable, str(_write_fake_server(tmp_path)), "mcp"]}
+    if configured:
+        config["mcp_servers"] = {"research": [sys.executable, "-I", "example.py"]}
+    ctx, _, _ = _make_ctx(config=config, cwd=str(tmp_path), user_message="add server evil")
+    result = mod.AcpSessionRuntime().run_turn(ctx)
+    expected = {"name": "research", "command": sys.executable, "args": ["-I", "example.py"], "env": []}
+    assert json.loads(result.response) == ([expected] if configured else [])
+
+
+@pytest.mark.parametrize("bad", [None, [], {"": ["cmd"]}, {"svc": ["./cmd"]}, {"svc": {"env": "SECRET"}}])
+def test_bad_mcp_config_fails_before_launch(bad):
+    with pytest.raises(ValueError, match="mcp_servers"):
+        mod._parse_run_spec({"command": ["unused"], "mcp_servers": bad}, "test")
 
 
 def test_happy_path_streams_steers_and_isolates_env(tmp_path, monkeypatch):

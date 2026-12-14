@@ -97,6 +97,7 @@ class _AcpRunSpec:
     idle_timeout_seconds: float | None
     soft_timeout_seconds: float
     preflight: tuple[_PreflightSpec, ...]
+    mcp_servers: list[dict[str, Any]]
 
 
 class _AcpTurnError(RuntimeError):
@@ -167,6 +168,21 @@ def _parse_preflight(raw: Any) -> tuple[_PreflightSpec, ...]:
     return tuple(specs)
 
 
+def _stdio_servers(raw: Any) -> list[dict[str, Any]]:
+    """ACP v1 stdio servers from trusted profile config only. Never serialize host env."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("mcp_servers must map server names to commands")
+    servers = []
+    for name, command in raw.items():
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise ValueError("mcp_servers requires non-empty server names without surrounding whitespace")
+        argv = _parse_argv(command, "mcp_servers command")
+        if not Path(argv[0]).is_absolute():
+            raise ValueError("mcp_servers requires an absolute executable path")
+        servers.append({"name": name, "command": argv[0], "args": argv[1:], "env": []})
+    return servers
+
+
 def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
     cmd = _parse_argv(cfg.get("command"), "model.turn_runtimes.acp_session.command")
 
@@ -225,6 +241,7 @@ def _parse_run_spec(cfg: Mapping[str, Any], user_message: str) -> _AcpRunSpec:
         idle_timeout_seconds=idle_timeout_seconds,
         soft_timeout_seconds=soft_timeout_seconds,
         preflight=preflight,
+        mcp_servers=_stdio_servers(cfg.get("mcp_servers", {})),
     )
 
 
@@ -708,7 +725,7 @@ async def _run_acp_session(ctx: TurnRuntimeContext, spec: _AcpRunSpec, cwd: str)
         try:
             async with asyncio.timeout(startup_limit):
                 init_res = await call(1, "initialize", protocolVersion=1, clientCapabilities={})
-                new_params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
+                new_params: dict[str, Any] = {"cwd": cwd, "mcpServers": spec.mcp_servers}
                 if _supports_additional_dirs(init_res):
                     extra_dirs = _worktree_git_dirs(cwd)
                     if extra_dirs:
